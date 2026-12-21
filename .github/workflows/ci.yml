@@ -50,6 +50,40 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  coverage:
+    name: Rust coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install coverage tools
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --component llvm-tools-preview
+          rustup default stable
+          cargo install cargo-llvm-cov --version 0.9.1 --locked
+
+      - name: Collect library and heap-buffer ownership coverage
+        run: |
+          cargo llvm-cov --release --lib --no-report
+          cargo llvm-cov --release --features std,heap-buffers --test ffi_heap_buffers --no-report
+
+      - name: Publish coverage summary and generate HTML
+        run: |
+          {
+            echo '## Rust coverage'
+            echo '```text'
+            cargo llvm-cov report --release
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --release --html
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage
+          path: target/llvm-cov/html
+          if-no-files-found: error
+          retention-days: 7
+
   python:
     name: python integration (3.13)
     needs: rust
