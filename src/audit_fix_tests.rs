@@ -24,6 +24,21 @@ const A: Ep = ([10, 0, 0, 2], 40000);
 const B: Ep = ([10, 0, 0, 3], 40001);
 const X: Ep = ([198, 18, 0, 9], 5555);
 
+#[test]
+fn loop_budget_allows_exactly_the_cap() {
+    let mut iters = 0;
+    assert!(!crate::loop_budget_exhausted(&mut iters, 2, "test"));
+    assert!(!crate::loop_budget_exhausted(&mut iters, 2, "test"));
+    assert_eq!(iters, 2);
+}
+
+#[test]
+#[should_panic(expected = "internal loop budget exhausted in test (> 2 iterations)")]
+fn loop_budget_panics_after_the_cap() {
+    let mut iters = 2;
+    crate::loop_budget_exhausted(&mut iters, 2, "test");
+}
+
 fn ep(e: Ep) -> Endpoint {
     Endpoint { ip: e.0, port: e.1 }
 }

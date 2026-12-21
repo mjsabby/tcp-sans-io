@@ -224,17 +224,12 @@ pub const MAX_PACKET: usize = 20 + 20 + MSS as usize;
 #[allow(clippy::panic)]
 pub(crate) fn loop_budget_exhausted(iters: &mut u32, cap: u32, _what: &str) -> bool {
     *iters = iters.wrapping_add(1);
-    if *iters <= cap {
-        return false;
-    }
+    let exhausted = *iters > cap;
     #[cfg(any(test, feature = "std"))]
-    {
+    if exhausted {
         panic!("internal loop budget exhausted in {_what} (> {cap} iterations)");
     }
-    #[cfg(not(any(test, feature = "std")))]
-    {
-        true
-    }
+    exhausted
 }
 
 #[cfg(test)]
