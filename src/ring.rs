@@ -1,16 +1,20 @@
-//! Fixed-capacity, zero-allocation byte ring buffer.
+//! Byte ring buffer.
 //!
-//! Used for both the application-facing send and receive queues. Capacity is
-//! statically chosen via const generics so the ring itself lives inside the
-//! [`crate::tcb::Tcb`] without ever touching an allocator.
+//! Used for both the application-facing send and receive queues. The largest
+//! capacity is statically chosen via const generics. By default it is also
+//! the only one, and the ring itself lives inside the [`crate::tcb::Tcb`]
+//! without ever touching an allocator. Under `heap-buffers` a ring is
+//! allocated, and may be smaller than that and change its size (see
+//! `Ring::resize`).
 
 use crate::error::TcpError;
 
-/// SPSC byte ring with capacity `N`. `N` *must* be a power of two — this is
-/// checked at construction time so the modulo can be a cheap mask.
+/// SPSC byte ring with a capacity of at most `N`. Capacities *must* be powers
+/// of two — this is checked at construction time so the modulo can be a cheap
+/// mask.
 pub struct Ring<const N: usize> {
     #[cfg(feature = "heap-buffers")]
-    buf: alloc::boxed::Box<[u8]>, // always length N; allocated off the stack
+    buf: alloc::boxed::Box<[u8]>, // as long as the capacity; allocated off the stack
     #[cfg(not(feature = "heap-buffers"))]
     buf: [u8; N],
     head: usize, // read cursor (next byte to read)
@@ -40,12 +44,20 @@ impl<const N: usize> Ring<N> {
     /// builds (no RVO). Returns `Overflow` on bad `N` or allocation failure.
     #[cfg(feature = "heap-buffers")]
     pub fn new() -> Result<Self, TcpError> {
-        if N == 0 || (N & (N - 1)) != 0 {
+        Self::with_capacity(N)
+    }
+
+    /// As [`Self::new`], but with a capacity of `capacity` bytes for now, a
+    /// power of two up to `N`.
+    #[cfg(feature = "heap-buffers")]
+    pub fn with_capacity(capacity: usize) -> Result<Self, TcpError> {
+        if !N.is_power_of_two() || !capacity.is_power_of_two() || capacity > N {
             return Err(TcpError::Overflow);
         }
         let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        v.try_reserve_exact(N).map_err(|_| TcpError::Overflow)?;
-        v.resize(N, 0);
+        v.try_reserve_exact(capacity)
+            .map_err(|_| TcpError::Overflow)?;
+        v.resize(capacity, 0);
         Ok(Self {
             buf: v.into_boxed_slice(),
             head: 0,
@@ -54,9 +66,29 @@ impl<const N: usize> Ring<N> {
         })
     }
 
+    /// Move to a new buffer of `capacity` bytes, a power of two up to `N`.
+    /// The stored bytes stay, and of the free space past the write cursor as
+    /// much as there is in both buffers, with whatever [`Self::write_at`] has
+    /// parked there. If the stored bytes do not fit or the allocation fails,
+    /// the result is `Overflow` and nothing changes.
+    #[cfg(feature = "heap-buffers")]
+    pub fn resize(&mut self, capacity: usize) -> Result<(), TcpError> {
+        if capacity < self.len {
+            return Err(TcpError::Overflow);
+        }
+        let mut new = Self::with_capacity(capacity)?;
+        // All of it counts as stored for the moment, to have it copied.
+        let len = core::mem::replace(&mut self.len, self.buf.len());
+        self.peek(&mut new.buf);
+        new.tail = len;
+        new.len = len;
+        *self = new;
+        Ok(())
+    }
+
     #[inline]
     pub const fn capacity(&self) -> usize {
-        N
+        self.buf.len()
     }
 
     #[inline]
@@ -71,7 +103,7 @@ impl<const N: usize> Ring<N> {
 
     #[inline]
     pub const fn free(&self) -> usize {
-        N - self.len
+        self.capacity() - self.len
     }
 
     /// Append as many bytes from `src` as will fit. Returns the number copied.
@@ -80,8 +112,8 @@ impl<const N: usize> Ring<N> {
         if n == 0 {
             return 0;
         }
-        let mask = N - 1;
-        let first = core::cmp::min(n, N - (self.tail & mask));
+        let mask = self.capacity() - 1;
+        let first = core::cmp::min(n, self.capacity() - (self.tail & mask));
         // SAFETY-equivalent: bounds are derived from `mask` + `min`, both safe.
         let tail_off = self.tail & mask;
         if let (Some(dst), Some(s)) = (
@@ -114,9 +146,9 @@ impl<const N: usize> Ring<N> {
         if n == 0 {
             return 0;
         }
-        let mask = N - 1;
+        let mask = self.capacity() - 1;
         let head_off = self.head & mask;
-        let first = core::cmp::min(n, N - head_off);
+        let first = core::cmp::min(n, self.capacity() - head_off);
         if let (Some(d), Some(s)) = (
             dst.get_mut(..first),
             self.buf.get(head_off..head_off + first),
@@ -143,9 +175,9 @@ impl<const N: usize> Ring<N> {
         if n == 0 {
             return 0;
         }
-        let mask = N - 1;
+        let mask = self.capacity() - 1;
         let start = (self.head.wrapping_add(offset)) & mask;
-        let first = core::cmp::min(n, N - start);
+        let first = core::cmp::min(n, self.capacity() - start);
         if let (Some(d), Some(s)) = (dst.get_mut(..first), self.buf.get(start..start + first)) {
             d.copy_from_slice(s);
         }
@@ -172,9 +204,9 @@ impl<const N: usize> Ring<N> {
         if n == 0 {
             return 0;
         }
-        let mask = N - 1;
+        let mask = self.capacity() - 1;
         let start = self.tail.wrapping_add(offset) & mask;
-        let first = core::cmp::min(n, N - start);
+        let first = core::cmp::min(n, self.capacity() - start);
         if let (Some(dst), Some(s)) = (self.buf.get_mut(start..start + first), src.get(..first)) {
             dst.copy_from_slice(s);
         }
@@ -203,8 +235,8 @@ impl<const N: usize> Ring<N> {
     /// storage. Bytes written there become readable through [`Self::commit`].
     pub fn free_regions(&mut self, max: usize) -> (&mut [u8], &mut [u8]) {
         let n = core::cmp::min(max, self.free());
-        let start = self.tail & (N - 1);
-        let first = core::cmp::min(n, N - start);
+        let start = self.tail & (self.capacity() - 1);
+        let first = core::cmp::min(n, self.capacity() - start);
         let wrapped = n - first;
         match self.buf.split_at_mut_checked(start) {
             Some((before, after)) => (
@@ -213,6 +245,17 @@ impl<const N: usize> Ring<N> {
             ),
             None => (&mut [], &mut []),
         }
+    }
+
+    /// The stored bytes as at most two slices: the second is empty unless
+    /// they wrap around the end of the storage.
+    pub fn stored(&self) -> (&[u8], &[u8]) {
+        let start = self.head & (self.capacity() - 1);
+        let first = core::cmp::min(self.len, self.capacity() - start);
+        (
+            self.buf.get(start..start + first).unwrap_or_default(),
+            self.buf.get(..self.len - first).unwrap_or_default(),
+        )
     }
 
     /// Drop `n` bytes from the head. Saturates at `len`.
@@ -294,5 +337,94 @@ mod tests {
         assert_eq!(out, [0xaa, 0xaa, 1, 2, 3, 4, 5, 6, 7]);
         let (a, b) = r.free_regions(3);
         assert_eq!((a.len(), b.len()), (3, 0), "clipped to max");
+    }
+
+    #[test]
+    fn stored_splits_where_the_bytes_wrap() {
+        let mut r: Ring<8> = Ring::new().unwrap();
+        assert_eq!(r.stored(), (&[][..], &[][..]));
+        assert_eq!(r.write(&[0; 6]), 6);
+        r.consume(5);
+        assert_eq!(r.write(&[1, 2, 3, 4, 5]), 5);
+        assert_eq!(r.stored(), (&[0, 1, 2][..], &[3, 4, 5][..]));
+    }
+
+    /// Random operations against a model of the ring: the stored bytes, and
+    /// those parked past the write cursor, by offset.
+    #[cfg(feature = "heap-buffers")]
+    #[test]
+    fn resize_keeps_stored_and_parked_bytes() {
+        extern crate std;
+        use std::collections::{BTreeMap, VecDeque};
+        use std::vec::Vec;
+
+        let mut r: Ring<256> = Ring::with_capacity(16).unwrap();
+        let mut stored: VecDeque<u8> = VecDeque::new();
+        let mut parked: BTreeMap<usize, u8> = BTreeMap::new();
+        let mut x = 1u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as usize % n
+        };
+        let (mut larger, mut smaller, mut refused) = (0, 0, 0);
+        for step in 0..100_000usize {
+            let bytes: Vec<u8> = (0..below(40)).map(|k| (step + 37 * k) as u8).collect();
+            let mut advance = 0;
+            match below(5) {
+                0 => {
+                    advance = r.write(&bytes);
+                    assert_eq!(advance, bytes.len().min(r.capacity() - stored.len()));
+                    stored.extend(&bytes[..advance]);
+                }
+                1 => {
+                    let at = below(r.free() + 2);
+                    let n = r.write_at(at, &bytes);
+                    assert_eq!(n, bytes.len().min(r.free().saturating_sub(at)));
+                    parked.extend((at..).zip(bytes[..n].iter().copied()));
+                }
+                2 => {
+                    advance = (0..).take_while(|at| parked.contains_key(at)).count();
+                    assert_eq!(r.commit(advance), advance);
+                    stored.extend(parked.values().take(advance));
+                }
+                3 => {
+                    let mut out = [0; 40];
+                    let n = r.read(&mut out[..bytes.len()]);
+                    assert_eq!(n, bytes.len().min(stored.len()));
+                    assert!(stored.drain(..n).eq(out[..n].iter().copied()));
+                }
+                _ => {
+                    let (old, new) = (r.capacity(), 1 << below(9));
+                    if r.resize(new).is_ok() {
+                        assert_eq!(r.capacity(), new);
+                        assert!(new >= stored.len());
+                        parked.retain(|at, _| stored.len() + at < new);
+                        larger += usize::from(new > old);
+                        smaller += usize::from(new < old);
+                    } else {
+                        assert_eq!(r.capacity(), old, "nothing has changed");
+                        assert!(new < stored.len());
+                        refused += 1;
+                    }
+                }
+            }
+            if advance > 0 {
+                let rest = parked.split_off(&advance);
+                parked = rest.into_iter().map(|(at, b)| (at - advance, b)).collect();
+            }
+            assert_eq!(
+                (r.len(), r.free()),
+                (stored.len(), r.capacity() - stored.len())
+            );
+            let (a, b) = r.stored();
+            assert!(a.iter().chain(b).eq(&stored), "step {step}");
+        }
+        assert!(
+            larger.min(smaller).min(refused) > 500,
+            "{larger} {smaller} {refused}"
+        );
+        assert!(r.resize(0).is_err() && r.resize(48).is_err() && r.resize(512).is_err());
     }
 }

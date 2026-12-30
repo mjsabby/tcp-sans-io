@@ -261,8 +261,9 @@ const _: () = assert!(core::mem::size_of::<TcbStats>() == 128);
 
 /// Per-connection state.
 ///
-/// `BUF` is the capacity of each of the send and receive rings, `RTX` the
-/// most segments in flight (the retransmission queue) and `TXQ` the most
+/// `BUF` is the capacity of each of the send and receive rings (the largest
+/// one, if they are allocated: see `Tcb::new_boxed`), `RTX` the most
+/// segments in flight (the retransmission queue) and `TXQ` the most
 /// packets staged for [`Tcb::extract_packet`] (the egress ring). The
 /// defaults are sized for the default 1 MiB rings; a TCB with smaller rings
 /// needs proportionally less of the other two, which
@@ -548,6 +549,42 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
     /// to `align_of::<Self>()`. Any previous value is overwritten without
     /// being dropped.
     pub unsafe fn init_in_place(p: *mut Self, cfg: TcbConfig) -> Result<(), TcpError> {
+        // SAFETY: passed on to the caller.
+        unsafe { Self::init_with(p, cfg, BUF, BUF) }
+    }
+
+    /// Construct a TCB on the heap, without ever having it on the stack,
+    /// with rings that hold `send` and `recv` bytes for now (powers of two
+    /// up to `BUF`). Most connections never need more. For the others, see
+    /// [`Tcb::resize_send`] and [`Tcb::grow_recv`]. The window scale is that
+    /// of `BUF`, so the receive window can follow.
+    #[cfg(feature = "heap-buffers")]
+    pub fn new_boxed(
+        cfg: TcbConfig,
+        send: usize,
+        recv: usize,
+    ) -> Result<alloc::boxed::Box<Self>, TcpError> {
+        let mut b = alloc::boxed::Box::<Self>::new_uninit();
+        // SAFETY: storage for one `Self`, which `init_with` fully
+        // initialises on success.
+        unsafe {
+            Self::init_with(b.as_mut_ptr(), cfg, send, recv)?;
+            Ok(b.assume_init())
+        }
+    }
+
+    /// [`Self::init_in_place`], with the initial capacities of the two rings
+    /// where they are allocated.
+    ///
+    /// # Safety
+    /// As [`Self::init_in_place`].
+    #[cfg_attr(not(feature = "heap-buffers"), allow(unused_variables))]
+    unsafe fn init_with(
+        p: *mut Self,
+        cfg: TcbConfig,
+        send: usize,
+        recv: usize,
+    ) -> Result<(), TcpError> {
         // The queues are zero-filled below rather than built by their
         // `new`, so check their capacities here (at compile time).
         let () = RtxQueue::<RTX>::VALID;
@@ -576,8 +613,8 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
             {
                 // Allocate both before writing either, so a failed second
                 // allocation drops the first instead of leaking it.
-                let send_ring = Ring::new()?;
-                let recv_ring = Ring::new()?;
+                let send_ring = Ring::with_capacity(send)?;
+                let recv_ring = Ring::with_capacity(recv)?;
                 core::ptr::addr_of_mut!((*p).send_ring).write(send_ring);
                 core::ptr::addr_of_mut!((*p).recv_ring).write(recv_ring);
             }
@@ -659,7 +696,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         self.snd_wl1 = 0;
         self.snd_wl2 = 0;
         self.rcv_nxt = 0;
-        self.rcv_wnd = BUF as u32;
+        self.rcv_wnd = self.recv_ring.capacity() as u32;
         self.irs = 0;
         self.rcv_adv_edge = 0;
         self.last_ack_sent = 0;
@@ -1391,10 +1428,48 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         Ok(n)
     }
 
+    /// Bytes the send ring can hold, sent or not.
+    pub fn send_capacity(&self) -> usize {
+        self.send_ring.capacity()
+    }
+
+    /// Bytes the receive ring can hold: the largest window for the peer.
+    pub fn recv_capacity(&self) -> usize {
+        self.recv_ring.capacity()
+    }
+
+    /// Give the send ring a capacity of `capacity` bytes, a power of two up
+    /// to `BUF`. It limits what can be in flight, so it should be about twice
+    /// what the peer's window and `cwnd` allow, if there is that much to
+    /// send. Can be made smaller, too, for example on an idle connection.
+    /// `Overflow` if what is queued does not fit or there is no memory,
+    /// `InvalidState` while a loan is out (see [`Self::send_reserve`]).
+    #[cfg(feature = "heap-buffers")]
+    pub fn resize_send(&mut self, capacity: usize) -> Result<(), TcpError> {
+        if self.send_lent != 0 {
+            return Err(TcpError::InvalidState);
+        }
+        self.send_ring.resize(capacity)
+    }
+
+    /// Give the receive ring a capacity of `capacity` bytes, a power of two
+    /// up to `BUF`. The peer learns of its larger window with the next
+    /// segment, or once the application reads. `Overflow` if it had more
+    /// already, since the peer may be about to fill the space it was
+    /// offered, or if there is no memory.
+    #[cfg(feature = "heap-buffers")]
+    pub fn grow_recv(&mut self, capacity: usize) -> Result<(), TcpError> {
+        if capacity < self.recv_ring.capacity() {
+            return Err(TcpError::Overflow);
+        }
+        self.recv_ring.resize(capacity)
+    }
+
     /// Copy received in-order data out. Returns `ConnectionClosed` once the
     /// ring is empty and the peer has FINned, `ConnectionReset` after a
     /// reset, a timeout or an abort (after a reset or a timeout, only once
-    /// the bytes received before it are read). In `FIN_WAIT_2`, consuming data restarts the FIN_WAIT_2 timeout.
+    /// the bytes received before it are read). In `FIN_WAIT_2`, consuming
+    /// data restarts the FIN_WAIT_2 timeout.
     pub fn recv(&mut self, dst: &mut [u8]) -> Result<usize, TcpError> {
         if let Some(e) = self.error {
             // A reset or a timeout keeps the bytes already received
@@ -1406,26 +1481,59 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         }
         let n = self.recv_ring.read(dst);
         if n > 0 {
-            if self.state == State::FinWait2 && self.fin_wait2_timeout_ms != 0 && !self.half_closed
-            {
-                self.fin_wait2_deadline = Deadline::at(
-                    self.now_ms
-                        .saturating_add(u64::from(self.fin_wait2_timeout_ms)),
-                );
-            }
-            self.maybe_send_window_update()?;
-        }
-        if n == 0 {
-            match self.state {
-                State::Closed
-                | State::CloseWait
-                | State::LastAck
-                | State::Closing
-                | State::TimeWait => return Err(TcpError::ConnectionClosed),
-                _ => {}
-            }
+            self.after_read()?;
+        } else if self.recv_ended() {
+            return Err(TcpError::ConnectionClosed);
         }
         Ok(n)
+    }
+
+    /// The received in-order data in place, for a host that would rather not
+    /// copy it twice: at most two slices, of which the second is empty unless
+    /// the data wraps around the end of the ring. Both are empty if there is
+    /// none yet. The errors are those of [`Self::recv`]. The data stays until
+    /// [`Self::recv_consume`].
+    pub fn recv_peek(&self) -> Result<(&[u8], &[u8]), TcpError> {
+        let empty = self.recv_ring.is_empty();
+        match self.error {
+            // As in `recv`, what came before a reset or a timeout is still
+            // readable.
+            Some(e) if empty || self.state != State::Closed => Err(e),
+            None if empty && self.recv_ended() => Err(TcpError::ConnectionClosed),
+            _ => Ok(self.recv_ring.stored()),
+        }
+    }
+
+    /// Drop the first `n` bytes of what [`Self::recv_peek`] returned (or all
+    /// of them, if there are fewer), as if [`Self::recv`] had copied them.
+    pub fn recv_consume(&mut self, n: usize) -> Result<(), TcpError> {
+        if n == 0 || self.recv_ring.is_empty() {
+            return Ok(());
+        }
+        self.recv_ring.consume(n);
+        if self.error.is_some() {
+            return Ok(());
+        }
+        self.after_read()
+    }
+
+    /// The peer has sent its last byte.
+    fn recv_ended(&self) -> bool {
+        matches!(
+            self.state,
+            State::Closed | State::CloseWait | State::LastAck | State::Closing | State::TimeWait
+        )
+    }
+
+    /// The application has read something, and goes on doing so.
+    fn after_read(&mut self) -> Result<(), TcpError> {
+        if self.state == State::FinWait2 && self.fin_wait2_timeout_ms != 0 && !self.half_closed {
+            self.fin_wait2_deadline = Deadline::at(
+                self.now_ms
+                    .saturating_add(u64::from(self.fin_wait2_timeout_ms)),
+            );
+        }
+        self.maybe_send_window_update()
     }
 
     /// Half-close: end our side of the stream (FIN after all queued data)
