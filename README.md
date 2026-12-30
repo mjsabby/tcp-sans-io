@@ -118,7 +118,9 @@ of 64, 64–1024) and `tx_slots_for(buf)` 8, 16 or 32 slots up to 64 KiB,
 256 KiB or above. With `heap-buffers` (rings allocated separately), a `Tcb`
 is 79,768 bytes on x86-64 whatever `BUF` is, but
 `Tcb<65536, { rtx_cap_for(65536) }, { tx_slots_for(65536) }>` is 20,680
-bytes and the 256 KiB equivalent 37,304.
+bytes and the 256 KiB equivalent 37,304. `BUF` is then only the largest
+capacity: a connection can start with much smaller rings and get larger ones
+when it needs them (see *Rings that grow* under *Using it from Rust*).
 
 `tcp_init` / `Tcb::init_in_place` build the TCB directly in its storage and
 need under 32 KiB of the calling thread's stack. `Tcb::new` returns the
@@ -482,7 +484,8 @@ tables. `TSB_PCAP=dir` captures each run's packet headers at the receiver;
 
 ```sh
 cargo build --release --lib       # cdylib + staticlib + rlib
-cargo test  --release --lib       # 307 tests: unit, conformance, loopback, property, server, security regressions, link simulation, smoltcp interop
+cargo test  --release --lib       # 310 tests: unit, conformance, loopback, property, server, security regressions, link simulation, smoltcp interop
+cargo test  --release --lib --features std,heap-buffers   # the same with allocated rings, and 3 more that resize them
 cargo clippy --release --lib --no-deps -- -D warnings
 ```
 
@@ -783,6 +786,25 @@ the lent bytes, even if the connection resets meanwhile (the commit then
 drops them), and `send` returns `WouldBlock`. Commit, with 0 if need be,
 before `reinit` or dropping the TCB. (Rust API only.)
 
+**Reading the receive ring in place.** The counterpart for a host that passes
+the data on, to a socket or into someone else's memory: `tcb.recv_peek()`
+lends what has been received as two slices (the second is non-empty only when
+the data wraps the end of the ring), and `tcb.recv_consume(n)` drops the first
+`n` bytes as if `recv` had copied them. The errors are those of `recv`.
+(Rust API only.)
+
+**Rings that grow.** With `heap-buffers`, `Tcb::new_boxed(cfg, send, recv)`
+allocates rings of `send` and `recv` bytes (powers of two up to `BUF`) instead
+of two of `BUF`. `tcb.resize_send(bytes)` then moves the send ring to a larger
+or smaller buffer, and `tcb.grow_recv(bytes)` the receive ring to a larger one
+(never to a smaller one: the peer may be about to fill the window it was
+offered). Everything queued moves along, out-of-order data included, and
+nothing changes if the allocation fails. The window scale is that of `BUF`
+from the start, so the window can follow. The stack never resizes a ring by
+itself: the host decides when. As a rule, a send ring should hold twice what
+the peer's window and `cwnd` allow (see `stats()`), and a receive ring twice
+what the application reads per round trip. (Rust API only.)
+
 ### How do you know you got it right? (canonical conformance)
 
 There is a canonical, executable answer: **drive a hash-verified
@@ -831,7 +853,7 @@ proof.
 |---|---|---|
 | **Property tests** | Wire codec round-trips; checksum integrity; serial-arithmetic; out-of-order reassembly vs a model | `src/property_tests.rs` (proptest, 4096 cases each) |
 | **Security regressions** | One test per finding of the public-deployment review: blind injection, RFC 5961 challenge/rate limits, forged zero window, PAWS, timestamp poisoning by a rejected ACK, ACK storms, old-data reflection, listener RSTs, SYN-SENT RST, simultaneous open, half-open replacement, cookie options, keyed timestamps, FIN_WAIT_2, slow-reader / zero-window stalls, no SACKed retransmits, ECE handling, no sequence rewinds, full-window out-of-order, D-SACK (reported and believed), forged TSecr, reply gating for unacceptable segments, MTU / PMTU / black-hole, FFI stack use, NULL / zero-length / misaligned FFI arguments. Second review: TS.Recent only after ACK validation, CE on a CWR segment, FIN after the peer's FIN, zero-window probe ACKs, out-of-order data beyond a FIN, FIN_WAIT_2 trickle and TIME_WAIT pinning, keyed listener ISNs, hybrid cookies (option preservation, spoofed-SYN lockout, rotation), black-hole probing | `src/security_tests.rs` |
-| **Link simulation** | Two real TCBs over a seeded discrete-event link (bottleneck queue, delay, loss, reordering, ACK loss, burst and tail loss, slow reader, chaos with sequence wrap). Asserts retransmissions equal drops, goodput vs the Mathis bound, TLP before RTO, clean closes, and that `next_deadline()` never leaves a host spinning | `src/sim_tests.rs` |
+| **Link simulation** | Two real TCBs over a seeded discrete-event link (bottleneck queue, delay, loss, reordering, ACK loss, burst and tail loss, slow reader, chaos with sequence wrap, rings resized at random with `heap-buffers`). Asserts retransmissions equal drops, goodput vs the Mathis bound, TLP before RTO, clean closes, and that `next_deadline()` never leaves a host spinning | `src/sim_tests.rs` |
 | **TCB internals** | R2 / SYN retry limits, keepalive, USER TIMEOUT, lost FIN, TIME_WAIT restart (and no restart by a forged FIN), FIN edge cases (FIN after FIN, out-of-order FIN consumed with one ACK and processed in SEG.SEQ order, ACK carried by a retransmitted FIN), unread data across the final close, byte-exact data after SND.UNA laps back to ISS (4 GiB; release builds), in-place init, liveness oracles, deadline reporting | `src/tcb/tests.rs` |
 | **C ABI ownership** | `tcp_destroy` releases the `heap-buffers` rings (counting allocator, own binary): `cargo test --release --features std,heap-buffers --test ffi_heap_buffers` | `tests/ffi_heap_buffers.rs` |
 | **Conformance tests** | Exact wire bytes per spec scenario | `src/conformance_tests.rs` |

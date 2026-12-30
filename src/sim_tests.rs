@@ -200,6 +200,8 @@ struct Flow {
     write_size: Option<usize>,
     /// Most segments the writer had in flight.
     peak_rtx: usize,
+    /// Reader uses `recv_peek` and `recv_consume` instead of `recv`.
+    in_place: bool,
     /// Reader drains at most this many bytes per ms (None = immediately).
     read_rate: Option<usize>,
     read_budget: usize,
@@ -216,6 +218,7 @@ impl Flow {
             recvd: 0,
             write_size: None,
             peak_rtx: 0,
+            in_place: false,
             read_rate: None,
             read_budget: 0,
             last_read_ms: 0,
@@ -283,7 +286,21 @@ impl Flow {
             if cap == 0 {
                 break;
             }
-            match t.recv(&mut buf[..cap]) {
+            let got = if self.in_place {
+                t.recv_peek().map(|(a, b)| {
+                    let n = cap.min(a.len() + b.len());
+                    for (to, from) in buf[..n].iter_mut().zip(a.iter().chain(b)) {
+                        *to = *from;
+                    }
+                    n
+                })
+            } else {
+                t.recv(&mut buf[..cap])
+            };
+            if self.in_place {
+                t.recv_consume(got.unwrap_or(0)).unwrap();
+            }
+            match got {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     for (k, &b) in buf[..n].iter().enumerate() {
@@ -322,6 +339,9 @@ struct SimOf<const B: usize, const R: usize, const X: usize> {
     f_ab: Flow,
     f_ba: Flow,
     start_us: u64,
+    /// Change the sizes of the rings at random.
+    #[cfg(feature = "heap-buffers")]
+    resize: Option<Rng>,
 }
 
 /// Default-sized TCBs.
@@ -361,7 +381,13 @@ impl<const B: usize, const R: usize, const X: usize> SimOf<B, R, X> {
         ba_bytes: usize,
         iss: (u32, u32),
     ) -> Self {
-        let a = boxed_tcb(TcbConfig {
+        let tcbs = Self::configs(iss).map(boxed_tcb);
+        Self::with_tcbs(fwd, rev, seed, ab_bytes, ba_bytes, tcbs)
+    }
+
+    /// For the client and the server.
+    fn configs(iss: (u32, u32)) -> [TcbConfig; 2] {
+        let a = TcbConfig {
             local: Endpoint {
                 ip: A_IP,
                 port: 40_000,
@@ -369,8 +395,8 @@ impl<const B: usize, const R: usize, const X: usize> SimOf<B, R, X> {
             remote: Endpoint { ip: B_IP, port: 80 },
             iss: iss.0,
             initial_rto_ms: 1000,
-        });
-        let mut b = boxed_tcb(TcbConfig {
+        };
+        let b = TcbConfig {
             local: Endpoint { ip: B_IP, port: 80 },
             remote: Endpoint {
                 ip: [0; 4],
@@ -378,7 +404,18 @@ impl<const B: usize, const R: usize, const X: usize> SimOf<B, R, X> {
             },
             iss: iss.1,
             initial_rto_ms: 1000,
-        });
+        };
+        [a, b]
+    }
+
+    fn with_tcbs(
+        fwd: LinkCfg,
+        rev: LinkCfg,
+        seed: u64,
+        ab_bytes: usize,
+        ba_bytes: usize,
+        [a, mut b]: [Box<Tcb<B, R, X>>; 2],
+    ) -> Self {
         b.set_now(0);
         b.set_secret(&[0x42; 16]);
         b.listen().unwrap();
@@ -391,6 +428,8 @@ impl<const B: usize, const R: usize, const X: usize> SimOf<B, R, X> {
             f_ab: Flow::new(0x00, ab_bytes),
             f_ba: Flow::new(0x5A, ba_bytes),
             start_us: 0,
+            #[cfg(feature = "heap-buffers")]
+            resize: None,
         };
         s.a.set_now(0);
         s.a.connect().unwrap();
@@ -447,6 +486,20 @@ impl<const B: usize, const R: usize, const X: usize> SimOf<B, R, X> {
         }
         self.f_ab.pump_recv(&mut self.b, self.now_us);
         self.f_ba.pump_recv(&mut self.a, self.now_us);
+        #[cfg(feature = "heap-buffers")]
+        if let Some(rng) = &mut self.resize {
+            for t in [&mut self.a, &mut self.b] {
+                if rng.chance_ppm(100_000) {
+                    // Refused if it is too small for what is queued.
+                    let (old, new) = (t.send_capacity(), 1024 << (rng.next() % 11));
+                    let done = t.resize_send(new).is_ok();
+                    assert_eq!(t.send_capacity(), if done { new } else { old });
+                }
+                if rng.chance_ppm(10_000) {
+                    let _ = t.grow_recv(2 * t.recv_capacity());
+                }
+            }
+        }
     }
 
     /// Advance until `done` holds; false on deadlock or `limit_us`.
@@ -801,6 +854,59 @@ fn chaos_seeds_complete<const B: usize, const R: usize, const X: usize>() {
         );
         assert!(o.a.rto_count + o.b.rto_count <= 6, "RTO-driven recovery");
         s.close_both();
+    }
+}
+
+/// The same with rings that start small and change their size all the time,
+/// whatever is stored, parked or in flight.
+#[cfg(feature = "heap-buffers")]
+#[test]
+fn chaos_seeds_complete_while_rings_are_resized() {
+    for seed in 200..212u64 {
+        let link = LinkCfg::new(8, 30, 40).loss(20_000).reorder(30_000, 3);
+        let iss = (u32::MAX - 300_000, u32::MAX - 200_000);
+        let tcbs = Sim::configs(iss).map(|c| Tcb::new_boxed(c, 1024, 4096).unwrap());
+        let mut s = Sim::with_tcbs(link, link, seed, 768 * 1024, 512 * 1024, tcbs);
+        s.resize = Some(Rng(seed));
+        (s.f_ab.in_place, s.f_ba.in_place) = (seed % 2 == 0, seed % 3 == 0);
+        let o = s.run_transfer(900_000_000);
+        o.report(&std::format!("chaos seed {seed}, resized"), 1280 * 1024);
+        let [a, b] = [&s.a, &s.b].map(|t| t.recv_capacity());
+        assert!(a.min(b) > 4096, "grown to {a} and {b}");
+        s.close_both();
+    }
+}
+
+/// A small receive ring holds the sender back by its window, never by
+/// dropping what it has sent, and no longer once the ring has grown. A small
+/// send ring does the same. How the reader reads makes no difference.
+#[cfg(feature = "heap-buffers")]
+#[test]
+fn small_rings_limit_the_speed_until_they_grow() {
+    const BYTES: usize = 512 * 1024;
+    const SMALL: usize = 8 * 1024;
+    let link = LinkCfg::new(10, 100, 1000);
+    for (send, recv) in [(BUF_CAP, SMALL), (SMALL, BUF_CAP)] {
+        let run = |grow: bool, in_place: bool| {
+            let tcbs = Sim::configs((1, 2)).map(|c| Tcb::new_boxed(c, send, recv).unwrap());
+            let mut s = Sim::with_tcbs(link, link, 12, BYTES, 0, tcbs);
+            s.f_ab.in_place = in_place;
+            if grow {
+                assert!(s.run(60_000_000, |s| s.f_ab.recvd > 8 * SMALL));
+                s.a.resize_send(BUF_CAP).unwrap();
+                s.b.grow_recv(BUF_CAP).unwrap();
+            }
+            let o = s.run_transfer(60_000_000);
+            o.report(&std::format!("rings {send}/{recv}, grow {grow}"), BYTES);
+            assert_eq!(o.a.segs_retrans, 0);
+            s.close_both();
+            assert_eq!(s.b.recv_peek(), Err(crate::TcpError::ConnectionClosed));
+            o.secs
+        };
+        let (small, grown) = (run(false, false), run(true, false));
+        // At most the ring per round trip of 20 ms.
+        assert!(small > (BYTES / SMALL) as f64 * 0.02 && grown < small / 2.0);
+        assert_eq!((run(false, true), run(true, true)), (small, grown));
     }
 }
 

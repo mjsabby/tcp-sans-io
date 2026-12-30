@@ -1032,9 +1032,12 @@ fn received_bytes_stay_readable_after_a_reset() {
     .unwrap();
     assert_eq!(c.state(), State::Closed);
     let mut buf = [0u8; 32];
+    assert_eq!(c.recv_peek(), Ok((&b"last words"[..], &[][..])));
+    c.recv_consume(5).unwrap();
     let n = c.recv(&mut buf).unwrap();
-    assert_eq!(&buf[..n], b"last words");
+    assert_eq!(&buf[..n], b"words");
     assert_eq!(c.recv(&mut buf), Err(TcpError::ConnectionReset));
+    assert_eq!(c.recv_peek(), Err(TcpError::ConnectionReset));
 
     // The application's own abort discards what it has not read.
     let (mut c, iss) = established_ts();
@@ -1051,6 +1054,7 @@ fn received_bytes_stay_readable_after_a_reset() {
     .unwrap();
     c.abort().unwrap();
     assert_eq!(c.recv(&mut buf), Err(TcpError::ConnectionReset));
+    assert_eq!(c.recv_peek(), Err(TcpError::ConnectionReset));
 }
 
 /// After a tail loss probe, the peer's own data carrying the same ACK used

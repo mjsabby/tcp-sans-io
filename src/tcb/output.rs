@@ -563,7 +563,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
 
     /// Receive window to advertise, in bytes (before scaling). Receiver SWS
     /// avoidance (RFC 9293 §3.8.6.2.2): the right edge only moves when at
-    /// least `min(BUF/2, MSS)` more space opened, and it never moves left.
+    /// least `min(RCV.BUFF/2, MSS)` more space opened, and it never moves left.
     fn advertised_window(&self) -> u32 {
         let free = self.recv_ring.free() as u32;
         let cur = if seq_gt(self.rcv_adv_edge, self.rcv_nxt) {
@@ -571,7 +571,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         } else {
             0
         };
-        let thresh = (BUF as u32 / 2).min(u32::from(self.local_mss));
+        let thresh = (self.recv_ring.capacity() as u32 / 2).min(u32::from(self.local_mss));
         if free >= cur.saturating_add(thresh) {
             free
         } else {
