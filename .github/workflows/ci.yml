@@ -65,7 +65,9 @@ jobs:
       - name: Collect library and heap-buffer ownership coverage
         run: |
           cargo llvm-cov --release --lib --no-report
-          cargo llvm-cov --release --features std,heap-buffers --lib --test ffi_heap_buffers --no-report
+          cargo llvm-cov --release --features std,heap-buffers --test ffi_heap_buffers --no-report
+          # Only the tests that resize rings: the others are counted above, and slow when instrumented.
+          cargo llvm-cov --release --features std,heap-buffers --lib --no-report -- resize rings
 
       - name: Publish coverage summary and generate HTML
         run: |
