@@ -518,6 +518,7 @@ pub fn emit(
             dst.copy_from_slice(payload);
             true
         },
+        0,
         ip_id,
         ecn,
         true,
@@ -527,7 +528,9 @@ pub fn emit(
 /// [`emit`] for the TCB's own segments: `fill` writes the `payload_len`
 /// payload bytes straight into the datagram (returning false if it could
 /// not), and with `full_csum == false` the TCP checksum field carries only
-/// the pseudo-header sum for the host to complete (CHECKSUM_PARTIAL).
+/// the pseudo-header sum for the host to complete (CHECKSUM_PARTIAL). The
+/// headers and that sum also count `later` bytes of payload that the caller
+/// adds. Returns the number of bytes written.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_with(
     out: &mut [u8],
@@ -542,6 +545,7 @@ pub(crate) fn emit_with(
     options: &TcpOptions,
     payload_len: usize,
     fill: impl FnOnce(&mut [u8]) -> bool,
+    later: usize,
     ip_id: u16,
     ecn: u8,
     full_csum: bool,
@@ -555,7 +559,7 @@ pub(crate) fn emit_with(
     if out.len() < total {
         return Err(TcpError::BufferTooSmall);
     }
-    let total_u16 = u16::try_from(total).map_err(|_| TcpError::Overflow)?;
+    let total_u16 = u16::try_from(total + later).map_err(|_| TcpError::Overflow)?;
 
     // ---- IPv4 header --------------------------------------------------------
     let ip = out
@@ -616,7 +620,7 @@ pub(crate) fn emit_with(
     let tcp_csum = if full_csum {
         tcp_checksum(&src_ip, &dst_ip, tcp_segment)
     } else {
-        tcp_partial_checksum(&src_ip, &dst_ip, tcp_segment.len() as u32)
+        tcp_partial_checksum(&src_ip, &dst_ip, (tcp_segment.len() + later) as u32)
     };
     let tcp_mut = out
         .get_mut(IPV4_HDR_LEN..tcp_end)

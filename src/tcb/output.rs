@@ -6,7 +6,10 @@
 //! (RFC 9293 §3.8.6.2.1). Sequence numbers are never rewound; a
 //! retransmission re-sends a queued segment in place.
 
-use super::{seq_gt, seq_lt, Deadline, Tcb, BLACKHOLE_MSS1, PMTU_PROBE_MAX_MS, PMTU_PROBE_MIN_MS};
+use super::{
+    seq_gt, seq_lt, Datagram, Deadline, Tcb, BLACKHOLE_MSS1, HDR_LEN, PMTU_PROBE_MAX_MS,
+    PMTU_PROBE_MIN_MS,
+};
 use crate::congestion;
 use crate::error::TcpError;
 use crate::rtx_queue::{seg_flags, Seg};
@@ -15,19 +18,27 @@ use crate::wire::{self, flags, SackBlocks, Segment, TcpOptions};
 use crate::MSS;
 
 /// A segment's payload: `len` bytes at `off` past the start of the send ring.
+/// If `len` exceeds `size`, it is that of several segments with `size` bytes
+/// each (the last one may have less), which make one large datagram.
 #[derive(Clone, Copy)]
 struct RingSlice {
-    off: usize,
-    len: usize,
+    off: u32,
+    len: u32,
+    size: u32,
 }
 
-const NO_PAYLOAD: RingSlice = RingSlice { off: 0, len: 0 };
+const NO_PAYLOAD: RingSlice = RingSlice {
+    off: 0,
+    len: 0,
+    size: 0,
+};
 
 impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
     /// Emit as many segments as the congestion window, the peer's window
     /// and the egress ring allow; then (re)arm the persist timer if data is
     /// stuck with nothing in flight.
     pub(super) fn maybe_send_data(&mut self) -> Result<(), TcpError> {
+        self.large_due = false; // decided anew below
         if !matches!(
             self.state,
             State::Established
@@ -85,7 +96,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         if unsent == 0 {
             // A bare FIN owes no window or congestion credit.
             if self.fin_owed() && !self.rtx.is_full() {
-                return self.emit_new(0, true);
+                return self.emit_new(0, 0, true);
             }
             return Ok(false);
         }
@@ -116,9 +127,13 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         {
             self.cc.on_idle_restart(congestion::initial_window(mss));
         }
+        if self.tx_seg_max != 0 && probe.is_none() && self.large_len() > mss {
+            self.large_due = true;
+            return Ok(false);
+        }
         let fin = self.fin_owed() && len == unsent;
         let seq = self.snd_nxt;
-        let sent = self.emit_new(len, fin)?;
+        let sent = self.emit_new(len, len, fin)?;
         if let (true, Some((plen, cap))) = (sent, probe) {
             self.pmtu_probe_inflight = true;
             self.pmtu_probe_mss = cap;
@@ -126,6 +141,58 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
             self.pmtu_probe_end = seq.wrapping_add(plen);
         }
         Ok(sent)
+    }
+
+    /// How much new data may go out now as one large datagram (see
+    /// [`Tcb::set_tx_segmentation_offload`]): as many full segments as would
+    /// go out one by one, with the end of the queue behind them. It is not
+    /// worth it for a single segment.
+    pub(super) fn large_len(&self) -> u32 {
+        let mss = self.mss_payload();
+        let headers = u32::from(HDR_LEN) + if self.ts_enabled { 12 } else { 0 };
+        // A segment may go out while `pipe < cwnd`, so the last one may
+        // reach beyond `cwnd`. Each needs a record for retransmission.
+        let cwnd = self.cc.cwnd.saturating_sub(self.pipe()).div_ceil(mss);
+        let records = (RTX - self.rtx.len()) as u32;
+        let room = u32::from(self.tx_seg_max).saturating_sub(headers);
+        let most = room.min(cwnd.min(records).saturating_mul(mss));
+        // CWR belongs on one segment only (RFC 3168 §6.1.2).
+        if most <= mss || self.send_cwr_pending {
+            return 0;
+        }
+        let unsent = self.unsent_bytes();
+        let len = self.usable_window().min(unsent);
+        // The end of the queue goes alone if it has SACK blocks to carry.
+        let sacks = self.sack_enabled && (self.dsack.is_some() || !self.ooo.is_empty());
+        if len == unsent && len <= most && !sacks {
+            len
+        } else {
+            len.min(most) / mss * mss
+        }
+    }
+
+    /// Build a large datagram of `len` bytes, now that nothing else is
+    /// staged, and lend it to `f`.
+    pub(super) fn extract_large<R>(
+        &mut self,
+        len: u32,
+        f: impl FnOnce(Datagram<'_>) -> R,
+    ) -> Option<R> {
+        let size = self.mss_payload();
+        let off = self.snd_nxt.wrapping_sub(self.data_una()) as usize;
+        let fin = self.fin_owed() && len == self.unsent_bytes();
+        if !matches!(self.emit_new(len, size, fin), Ok(true)) {
+            self.tx_ring.clear(); // no headers without their payload
+            return None;
+        }
+        let payload = self.send_ring.stored_at(off, len as usize);
+        self.tx_ring.pop_with(|headers| {
+            f(Datagram {
+                headers,
+                payload,
+                segment_size: size as usize,
+            })
+        })
     }
 
     /// After a black-hole clamp, the next new segment may be a path-MTU
@@ -165,14 +232,16 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
             .saturating_add(u64::from(self.pmtu_probe_backoff_ms));
     }
 
-    /// Transmit `len` new bytes at `SND.NXT` (plus a FIN if `fin`).
-    pub(super) fn emit_new(&mut self, len: u32, fin: bool) -> Result<bool, TcpError> {
+    /// Transmit `len` new bytes at `SND.NXT` (plus a FIN if `fin`), in
+    /// segments of `size` bytes: more than one make a large datagram.
+    pub(super) fn emit_new(&mut self, len: u32, size: u32, fin: bool) -> Result<bool, TcpError> {
         let seq = self.snd_nxt;
         let payload = RingSlice {
-            off: seq.wrapping_sub(self.data_una()) as usize,
-            len: len as usize,
+            off: seq.wrapping_sub(self.data_una()),
+            len,
+            size,
         };
-        if len > u32::from(MSS) {
+        if size > u32::from(MSS) {
             return Err(TcpError::Overflow);
         }
         let fl =
@@ -180,18 +249,19 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         if !self.emit_data_segment(fl, seq, payload, len > 0)? {
             return Ok(false);
         }
-        let seq_len = len + u32::from(fin);
-        let pushed = self.rtx.push(Seg {
-            start: seq,
-            end: seq.wrapping_add(seq_len),
-            xmit_ts: self.now_ms,
-            xmit_seq: 0,
-            flags: if fin { seg_flags::FIN } else { 0 },
-            sent: 0,
-        });
-        if !pushed {
-            return Err(TcpError::Overflow);
+        // Every segment gets a record. A large datagram has only been counted
+        // as one of them so far.
+        let (mut start, mut left) = (seq, len);
+        while left > size {
+            let end = start.wrapping_add(size);
+            self.push_record(start, end, 0)?;
+            self.ip_id = self.ip_id.wrapping_add(1);
+            self.stats.segs_out = self.stats.segs_out.saturating_add(1);
+            (start, left) = (end, left - size);
         }
+        let seq_len = len + u32::from(fin);
+        let end = seq.wrapping_add(seq_len);
+        self.push_record(start, end, if fin { seg_flags::FIN } else { 0 })?;
         if fin {
             self.fin_sent = true;
             self.fin_seq = seq.wrapping_add(len);
@@ -208,6 +278,19 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         }
         self.maybe_arm_tlp();
         Ok(true)
+    }
+
+    /// Keep track of a segment, in case it has to be sent again.
+    fn push_record(&mut self, start: u32, end: u32, flags: u8) -> Result<(), TcpError> {
+        let pushed = self.rtx.push(Seg {
+            start,
+            end,
+            xmit_ts: self.now_ms,
+            xmit_seq: 0,
+            flags,
+            sent: 0,
+        });
+        pushed.then_some(()).ok_or(TcpError::Overflow)
     }
 
     /// Retransmit queued segment `i` (splitting it first if the path MSS
@@ -231,8 +314,9 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         }
         let plen = s.payload_len().min(mss);
         let payload = RingSlice {
-            off: s.start.wrapping_sub(self.data_una()) as usize,
-            len: plen as usize,
+            off: s.start.wrapping_sub(self.data_una()),
+            len: plen,
+            size: plen,
         };
         if plen > u32::from(MSS) {
             return Err(TcpError::Overflow);
@@ -265,6 +349,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
     fn update_persist(&mut self) {
         let stuck = self.unsent_bytes() > 0
             && self.snd_una == self.snd_nxt
+            && !self.large_due
             && matches!(
                 self.state,
                 State::Established
@@ -332,7 +417,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         payload: RingSlice,
         ect: bool,
     ) -> Result<bool, TcpError> {
-        let opts = self.segment_options(payload.len as u32);
+        let opts = self.segment_options(payload.size);
         let queued = self.emit_segment(fl, seq, self.rcv_nxt, &opts, payload, ect)?;
         if queued {
             // The ACK rides on this segment.
@@ -472,6 +557,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
                 0,
                 |_| true,
                 0,
+                0,
                 wire::ecn::NOT_ECT,
                 full_csum,
             )
@@ -482,6 +568,8 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         Ok(())
     }
 
+    /// Stage a segment, or only the headers of a large datagram:
+    /// [`Tcb::extract_datagram_with`] adds its payload.
     fn emit_segment(
         &mut self,
         flag_bits: u8,
@@ -522,8 +610,15 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         // segments, from the SYN on, count from its ISS-seeded counter.
         let syn_ack = flag_bits & (flags::SYN | flags::ACK) == flags::SYN | flags::ACK;
         let ip_id = if syn_ack { 0 } else { self.ip_id };
-        let full_csum = !self.tx_csum_offload;
-        // The payload goes straight from the send ring into the slot.
+        // The payload goes straight from the send ring into the slot, or for a
+        // large datagram straight from there to the host, later.
+        let large = payload.len > payload.size;
+        let (now, later) = if large {
+            (0, payload.len)
+        } else {
+            (payload.len, 0)
+        };
+        let full_csum = !self.tx_csum_offload && !large;
         let ring = &self.send_ring;
         let queued = self.tx_ring.push_with(|buf| {
             wire::emit_with(
@@ -537,8 +632,9 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
                 fl,
                 window,
                 options,
-                payload.len,
-                |dst| ring.peek_at(payload.off, dst) == dst.len(),
+                now as usize,
+                |dst| ring.peek_at(payload.off as usize, dst) == dst.len(),
+                later as usize,
                 ip_id,
                 ecn_cp,
                 full_csum,

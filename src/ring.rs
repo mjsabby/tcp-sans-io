@@ -250,11 +250,19 @@ impl<const N: usize> Ring<N> {
     /// The stored bytes as at most two slices: the second is empty unless
     /// they wrap around the end of the storage.
     pub fn stored(&self) -> (&[u8], &[u8]) {
-        let start = self.head & (self.capacity() - 1);
-        let first = core::cmp::min(self.len, self.capacity() - start);
+        self.stored_at(0, self.len)
+    }
+
+    /// Like [`Self::stored`], but only `n` bytes, from `offset` bytes past
+    /// the read cursor on (fewer if there are not as many).
+    pub fn stored_at(&self, offset: usize, n: usize) -> (&[u8], &[u8]) {
+        let offset = core::cmp::min(offset, self.len);
+        let n = core::cmp::min(n, self.len - offset);
+        let start = self.head.wrapping_add(offset) & (self.capacity() - 1);
+        let first = core::cmp::min(n, self.capacity() - start);
         (
             self.buf.get(start..start + first).unwrap_or_default(),
-            self.buf.get(..self.len - first).unwrap_or_default(),
+            self.buf.get(..n - first).unwrap_or_default(),
         )
     }
 

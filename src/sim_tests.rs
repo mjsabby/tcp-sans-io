@@ -24,6 +24,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::println;
 use std::vec::Vec;
 
+use crate::offload_tests::cut;
 use crate::rtx_queue::RTX_QUEUE_CAP;
 use crate::tcb::{events, Endpoint, Tcb, TcbConfig, TcbStats};
 use crate::tx_ring::TX_RING_CAP;
@@ -40,10 +41,10 @@ const RTX_64K: usize = crate::rtx_cap_for(BUF_64K);
 const TXQ_64K: usize = crate::tx_slots_for(BUF_64K);
 
 /// xorshift64* — deterministic, dependency-free.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -95,7 +96,7 @@ impl LinkCfg {
     }
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
 struct LinkStats {
     data_in: u64,
     data_dropped: u64,
@@ -112,6 +113,10 @@ struct Link {
     flight: BinaryHeap<Reverse<(u64, u64, Vec<u8>)>>,
     order: u64,
     stats: LinkStats,
+    /// The NIC in front of it does TCP segmentation offload.
+    offload: bool,
+    /// That NIC is often busy, so the host cannot give it all there is.
+    busy: bool,
 }
 
 fn payload_len(pkt: &[u8]) -> usize {
@@ -131,6 +136,8 @@ impl Link {
             flight: BinaryHeap::new(),
             order: 0,
             stats: LinkStats::default(),
+            offload: false,
+            busy: false,
         }
     }
 
@@ -320,7 +327,9 @@ impl Flow {
     }
 }
 
-fn boxed_tcb<const B: usize, const R: usize, const X: usize>(cfg: TcbConfig) -> Box<Tcb<B, R, X>> {
+pub(crate) fn boxed_tcb<const B: usize, const R: usize, const X: usize>(
+    cfg: TcbConfig,
+) -> Box<Tcb<B, R, X>> {
     let mut slot: Box<MaybeUninit<Tcb<B, R, X>>> = Box::new_uninit();
     // SAFETY: `init_in_place` fully initialises the storage on success.
     unsafe {
@@ -352,6 +361,17 @@ fn drain_into<const B: usize, const R: usize, const X: usize>(
     link: &mut Link,
     now_us: u64,
 ) {
+    if link.offload {
+        while !(link.busy && link.rng.chance_ppm(300_000)) {
+            let Some(packets) = t.extract_datagram_with(|d| cut(&d)) else {
+                break;
+            };
+            for p in packets {
+                link.send(now_us, p);
+            }
+        }
+        return;
+    }
     let mut buf = [0u8; MAX_PACKET];
     while let Ok(n) = t.extract_packet(&mut buf) {
         if n == 0 {
@@ -435,6 +455,15 @@ impl<const B: usize, const R: usize, const X: usize> SimOf<B, R, X> {
         s.a.connect().unwrap();
         drain_into(&mut s.a, &mut s.ab, 0);
         s
+    }
+
+    /// Both sides get a NIC with TCP segmentation offload.
+    fn offload(&mut self, busy: bool) {
+        for (t, link) in [(&mut self.a, &mut self.ab), (&mut self.b, &mut self.ba)] {
+            t.set_tx_csum_offload(true);
+            t.set_tx_segmentation_offload(65_535);
+            (link.offload, link.busy) = (true, busy);
+        }
     }
 
     fn tick_all(&mut self) {
@@ -522,11 +551,16 @@ impl<const B: usize, const R: usize, const X: usize> SimOf<B, R, X> {
                 .iter()
                 .any(|f| f.read_rate.is_some() && f.recvd < f.total)
                 .then_some(self.now_us + 1000);
+            let nic = [(&self.a, &self.ab), (&self.b, &self.ba)]
+                .iter()
+                .any(|(t, link)| link.busy && t.poll() & events::TX_PENDING != 0)
+                .then_some(self.now_us + 100);
             let Some(next) = [
                 tcb,
                 self.ab.next_delivery(),
                 self.ba.next_delivery(),
                 reader,
+                nic,
             ]
             .into_iter()
             .flatten()
@@ -596,6 +630,7 @@ impl<const B: usize, const R: usize, const X: usize> SimOf<B, R, X> {
     }
 }
 
+#[derive(Debug, PartialEq)]
 struct Outcome {
     secs: f64,
     a: TcbStats,
@@ -873,6 +908,44 @@ fn chaos_seeds_complete_while_rings_are_resized() {
         o.report(&std::format!("chaos seed {seed}, resized"), 1280 * 1024);
         let [a, b] = [&s.a, &s.b].map(|t| t.recv_capacity());
         assert!(a.min(b) > 4096, "grown to {a} and {b}");
+        s.close_both();
+    }
+}
+
+/// TCP segmentation offload changes nothing on the wire. The same packets
+/// leave at the same time, so the same ones are lost.
+#[test]
+fn segmentation_offload_changes_no_transfer() {
+    // With so many slots, the egress ring never holds a packet back.
+    type Sim = SimOf<BUF_CAP, RTX_QUEUE_CAP, 1024>;
+    for seed in 300..306u64 {
+        let link = LinkCfg::new(8, 30, 40).loss(5_000).reorder(30_000, 3);
+        let iss = (u32::MAX - 300_000, u32::MAX - 200_000);
+        let [without, with] = [false, true].map(|offload| {
+            let mut s = Sim::with_iss(link, link, seed, 2 * MIB, MIB, iss);
+            if offload {
+                s.offload(false);
+            }
+            let o = s.run_transfer(900_000_000);
+            s.close_both();
+            (o, s.now_us)
+        });
+        assert_eq!(with, without);
+    }
+}
+
+/// The host is slow to extract, whatever happens meanwhile.
+#[test]
+fn chaos_seeds_complete_with_segmentation_offload_and_a_busy_nic() {
+    for seed in 310..316u64 {
+        let link = LinkCfg::new(8, 30, 40).loss(20_000).reorder(30_000, 3);
+        let iss = (u32::MAX - 300_000, u32::MAX - 200_000);
+        let (ab, ba) = (768 * 1024, 512 * 1024);
+        let mut s = SimOf::<BUF_64K, RTX_64K, TXQ_64K>::with_iss(link, link, seed, ab, ba, iss);
+        s.offload(true);
+        let o = s.run_transfer(900_000_000);
+        o.report(&std::format!("chaos seed {seed}, busy NIC"), ab + ba);
+        assert!(o.a.rto_count + o.b.rto_count <= 6, "RTO-driven recovery");
         s.close_both();
     }
 }
