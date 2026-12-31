@@ -222,7 +222,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         let (sent, is_retrans) = if unsent > 0 && usable >= unsent.min(mss) && !self.rtx.is_full() {
             let len = unsent.min(mss);
             let fin = self.fin_owed() && len == unsent;
-            (self.emit_new(len, fin)?, false)
+            (self.emit_new(len, len, fin)?, false)
         } else {
             match self.rtx.len().checked_sub(1) {
                 Some(i) if self.rtx.get(i).is_some_and(|s| !s.has(seg_flags::SACKED)) => {
@@ -260,7 +260,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         if usable > 0 && !self.rtx.is_full() {
             let len = usable.min(unsent).min(self.mss_payload());
             let fin = self.fin_owed() && len == unsent;
-            let _ = self.emit_new(len, fin)?;
+            let _ = self.emit_new(len, len, fin)?;
         } else {
             let _ = self.emit_probe(self.snd_una.wrapping_sub(1))?;
             self.probes_out = self.probes_out.saturating_add(1);

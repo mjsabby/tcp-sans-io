@@ -183,6 +183,38 @@ impl Deadline {
     }
 }
 
+/// An outbound datagram, lent by [`Tcb::extract_datagram_with`].
+#[derive(Copy, Clone, Debug)]
+pub struct Datagram<'a> {
+    /// The IPv4 and TCP headers, right in front of the payload.
+    pub headers: &'a [u8],
+    /// The payload. The second slice is empty unless it wraps around the end
+    /// of the send ring.
+    pub payload: (&'a [u8], &'a [u8]),
+    /// If not 0, the datagram is a large one, to be cut into segments with
+    /// so many bytes of payload each (virtio-net's `gso_size`); the last one
+    /// may have less. Each gets a copy of the headers with its own length,
+    /// sequence number, IP ID (counting up from this one) and checksums. FIN
+    /// and PSH are for the last one only. The TCP checksum field is as after
+    /// [`Tcb::set_tx_csum_offload`], for the length of the whole datagram.
+    pub segment_size: usize,
+}
+
+impl<'a> Datagram<'a> {
+    /// One that goes out as it is.
+    fn small(packet: &'a [u8]) -> Self {
+        let tcp_words = packet.get(32).map_or(0, |b| usize::from(b >> 4));
+        let (headers, payload) = packet
+            .split_at_checked(20 + 4 * tcp_words)
+            .unwrap_or((packet, &[]));
+        Self {
+            headers,
+            payload: (payload, &[]),
+            segment_size: 0,
+        }
+    }
+}
+
 /// Compact internal-state snapshot intended only for diagnostic logging.
 /// Layout is C-compatible so it can be exposed to FFI consumers.
 #[repr(C)]
@@ -438,6 +470,13 @@ pub struct Tcb<
     egress_paused: bool,
     /// Leave TCP checksums to the host (see [`Tcb::set_tx_csum_offload`]).
     tx_csum_offload: bool,
+    /// The largest datagram the host can have cut into segments, or 0 (see
+    /// [`Tcb::set_tx_segmentation_offload`]).
+    tx_seg_max: u16,
+    /// New data is due that makes a large datagram. It takes the place
+    /// behind what is staged, so nothing else may until the host extracts
+    /// it, but is only built then: its payload stays in the send ring.
+    large_due: bool,
     ip_id: u16,
 
     // ---- Passive open.
@@ -649,6 +688,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         self.now_ms = 0;
         self.egress_paused = false;
         self.tx_csum_offload = false;
+        self.tx_seg_max = 0;
         self.send_lent = 0;
         self.send_lent_conn = 0;
         self.conn_gen = 0;
@@ -764,6 +804,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         self.half_closed = false;
         self.error = None;
         self.owed_rst = None;
+        self.large_due = false;
         self.syn_rcvd_retries = 0;
         self.keepalive_probes = 0;
         self.keepalive_deadline = Deadline::OFF;
@@ -917,7 +958,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
     /// it. Call at rest (egress drained, after a `tick`).
     #[cfg(any(test, feature = "std"))]
     pub fn debug_check_liveness(&self) -> Result<(), &'static str> {
-        if self.tx_ring.peek_head_len().is_some() || self.state == State::Closed {
+        if self.tx_ring.peek_head_len().is_some() || self.large_due || self.state == State::Closed {
             return Ok(());
         }
         if self.snd_una != self.snd_nxt
@@ -1036,6 +1077,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
             self.maybe_arm_tlp();
         }
         self.egress_paused = paused;
+        self.large_due &= !paused; // not built yet, so it waits as well
     }
 
     /// TCP checksum offload: segments staged from now on carry only the
@@ -1051,6 +1093,19 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
     #[inline]
     pub fn set_tx_csum_offload(&mut self, on: bool) {
         self.tx_csum_offload = on;
+    }
+
+    /// TCP segmentation offload: the host can have a datagram of up to `max`
+    /// bytes (65,535 at most, headers included) cut into segments, by a NIC
+    /// (TSO) or a virtio-net peer (`VIRTIO_NET_HDR_GSO_TCPV4`). New data for
+    /// two segments or more then makes one large datagram, which only
+    /// [`Self::extract_datagram_with`] returns. It is built when the host
+    /// extracts it, from the send ring, which saves most of the work per
+    /// segment and a copy. What the peer gets is the same as without this,
+    /// apart from PSH: it is set on the last segment only. Retransmissions
+    /// are never combined. Off (0) by default and after [`Self::reinit`].
+    pub fn set_tx_segmentation_offload(&mut self, max: usize) {
+        self.tx_seg_max = u16::try_from(max).unwrap_or(u16::MAX);
     }
 
     /// Reconfigure (or disable, `idle_ms == 0`) keepalive (RFC 9293 §3.8.4).
@@ -1663,6 +1718,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         self.snd_nxt = self.snd_una;
         self.syn_unacked = false;
         self.fin_sent = false;
+        self.large_due = false;
         self.disarm_timers();
     }
 
@@ -1710,7 +1766,7 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         if matches!(self.state, State::SynRcvd) {
             ev |= events::HALF_OPEN;
         }
-        if !self.tx_ring.is_empty() {
+        if !self.tx_ring.is_empty() || self.large_due {
             ev |= events::TX_PENDING;
         }
         if self.error.is_some() {
@@ -1722,6 +1778,9 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
     /// Pop one staged outbound datagram into `out` (0 when none pending).
     /// `out` must hold at least [`crate::MAX_PACKET`] bytes.
     pub fn extract_packet(&mut self, out: &mut [u8]) -> Result<usize, TcpError> {
+        if self.large_due {
+            self.stage_large_in_segments()?;
+        }
         let n = self.tx_ring.pop_into(out)?;
         if self.owed_rst.is_some() {
             self.stage_owed_rst();
@@ -1747,10 +1806,43 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
     /// Pop one staged outbound datagram and lend it to `f` instead of
     /// copying it out (`None` when none is pending).
     pub fn extract_packet_with<R>(&mut self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        if self.large_due {
+            self.stage_large_in_segments().ok()?;
+        }
         let r = self.tx_ring.pop_with(f);
         if self.owed_rst.is_some() {
             self.stage_owed_rst();
         }
+        r
+    }
+
+    /// Like [`Self::extract_packet_with`], but the datagram may be a large
+    /// one (see [`Self::set_tx_segmentation_offload`]). Its payload is lent
+    /// straight from the send ring.
+    pub fn extract_datagram_with<R>(&mut self, f: impl FnOnce(Datagram<'_>) -> R) -> Option<R> {
+        if self.large_due && self.tx_ring.is_empty() {
+            let len = self.large_len();
+            if len > self.mss_payload() {
+                let r = self.extract_large(len, f);
+                // See what is due next. An error would come back with `tick`.
+                let _ = self.maybe_send_data();
+                return r;
+            }
+        }
+        self.extract_packet_with(|p| f(Datagram::small(p)))
+    }
+
+    /// The host does not extract large datagrams (any more): once it is the
+    /// turn of the one that is due, stage segments instead.
+    #[cold]
+    #[inline(never)]
+    fn stage_large_in_segments(&mut self) -> Result<(), TcpError> {
+        if !self.tx_ring.is_empty() {
+            return Ok(());
+        }
+        let max = core::mem::take(&mut self.tx_seg_max);
+        let r = self.maybe_send_data();
+        self.tx_seg_max = max;
         r
     }
 
@@ -1798,10 +1890,11 @@ impl<const BUF: usize, const RTX: usize, const TXQ: usize> Tcb<BUF, RTX, TXQ> {
         (self.send_ring.len() as u32).saturating_sub(sent_data)
     }
 
-    /// Nothing more may be staged: the ring is full or the host paused us.
+    /// Nothing more may be staged: the ring is full, a large datagram comes
+    /// next, or the host paused us.
     #[inline]
     fn egress_full(&self) -> bool {
-        self.egress_paused || self.tx_ring.is_full()
+        self.egress_paused || self.tx_ring.is_full() || self.large_due
     }
 
     /// Unacknowledged sequence space plus unsent data.

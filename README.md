@@ -484,7 +484,7 @@ tables. `TSB_PCAP=dir` captures each run's packet headers at the receiver;
 
 ```sh
 cargo build --release --lib       # cdylib + staticlib + rlib
-cargo test  --release --lib       # 310 tests: unit, conformance, loopback, property, server, security regressions, link simulation, smoltcp interop
+cargo test  --release --lib       # 326 tests: unit, conformance, loopback, property, server, security regressions, link simulation, smoltcp interop
 cargo test  --release --lib --features std,heap-buffers   # the same with allocated rings, and 3 more that resize them
 cargo clippy --release --lib --no-deps -- -D warnings
 ```
@@ -775,6 +775,22 @@ complete. `tcb.extract_packet_with(|dgram| ...)` lends the staged datagram to
 the closure instead of copying it into your buffer. The inbound counterpart is
 `inject_packet_l4_csum_trusted`. (Rust API only.)
 
+**Segmentation offload.** If something downstream can also cut a large
+datagram into segments (a NIC with TSO, or a virtio-net guest that negotiated
+`VIRTIO_NET_F_GUEST_TSO4`), call `tcb.set_tx_segmentation_offload(max)` with
+the largest datagram it takes, headers included (up to 65,535 bytes), and
+extract with `tcb.extract_datagram_with(|d| ...)`. Whenever new data for two
+segments or more may go out, `d` is one large datagram: `d.headers`, with a
+partial TCP checksum as above, `d.payload`, lent from the send ring as two
+slices (the second is non-empty only when the data wraps the end of the ring),
+and `d.segment_size`, the payload bytes per segment (`gso_size`), which is 0
+for a datagram that goes out as it is. It is built when you extract it, so it
+is never stale, and it saves a copy and most of the work per segment: 64 KiB
+take 0.65 µs instead of 2 µs (Ryzen 9 9950X). Nothing else changes. Cut into
+segments, it gives the packets that would have gone out otherwise, apart from
+PSH, which only the last one keeps. Loss recovery works on single segments, and
+retransmissions are never combined. (Rust API only.)
+
 **Filling the send ring in place.** Instead of receiving into your own buffer
 and copying it in with `send`, a host can have its data land in the send
 ring: `tcb.send_reserve(max)` lends the ring's free space as two slices (the
@@ -853,7 +869,8 @@ proof.
 |---|---|---|
 | **Property tests** | Wire codec round-trips; checksum integrity; serial-arithmetic; out-of-order reassembly vs a model | `src/property_tests.rs` (proptest, 4096 cases each) |
 | **Security regressions** | One test per finding of the public-deployment review: blind injection, RFC 5961 challenge/rate limits, forged zero window, PAWS, timestamp poisoning by a rejected ACK, ACK storms, old-data reflection, listener RSTs, SYN-SENT RST, simultaneous open, half-open replacement, cookie options, keyed timestamps, FIN_WAIT_2, slow-reader / zero-window stalls, no SACKed retransmits, ECE handling, no sequence rewinds, full-window out-of-order, D-SACK (reported and believed), forged TSecr, reply gating for unacceptable segments, MTU / PMTU / black-hole, FFI stack use, NULL / zero-length / misaligned FFI arguments. Second review: TS.Recent only after ACK validation, CE on a CWR segment, FIN after the peer's FIN, zero-window probe ACKs, out-of-order data beyond a FIN, FIN_WAIT_2 trickle and TIME_WAIT pinning, keyed listener ISNs, hybrid cookies (option preservation, spoofed-SYN lockout, rotation), black-hole probing | `src/security_tests.rs` |
-| **Link simulation** | Two real TCBs over a seeded discrete-event link (bottleneck queue, delay, loss, reordering, ACK loss, burst and tail loss, slow reader, chaos with sequence wrap, rings resized at random with `heap-buffers`). Asserts retransmissions equal drops, goodput vs the Mathis bound, TLP before RTO, clean closes, and that `next_deadline()` never leaves a host spinning | `src/sim_tests.rs` |
+| **Link simulation** | Two real TCBs over a seeded discrete-event link (bottleneck queue, delay, loss, reordering, ACK loss, burst and tail loss, slow reader, chaos with sequence wrap, rings resized at random with `heap-buffers`, segmentation offload). Asserts retransmissions equal drops, goodput vs the Mathis bound, TLP before RTO, clean closes, and that `next_deadline()` never leaves a host spinning | `src/sim_tests.rs` |
+| **Segmentation offload** | The same random inputs to a TCB with it and one without: cut into segments, its datagrams are the same packets, byte for byte. Also a host that is slow to extract, and single cases (size limits, ring wrap, loss, FIN, CWR, abort) | `src/offload_tests.rs` |
 | **TCB internals** | R2 / SYN retry limits, keepalive, USER TIMEOUT, lost FIN, TIME_WAIT restart (and no restart by a forged FIN), FIN edge cases (FIN after FIN, out-of-order FIN consumed with one ACK and processed in SEG.SEQ order, ACK carried by a retransmitted FIN), unread data across the final close, byte-exact data after SND.UNA laps back to ISS (4 GiB; release builds), in-place init, liveness oracles, deadline reporting | `src/tcb/tests.rs` |
 | **C ABI ownership** | `tcp_destroy` releases the `heap-buffers` rings (counting allocator, own binary): `cargo test --release --features std,heap-buffers --test ffi_heap_buffers` | `tests/ffi_heap_buffers.rs` |
 | **Conformance tests** | Exact wire bytes per spec scenario | `src/conformance_tests.rs` |
@@ -978,6 +995,7 @@ src/
 ├── server_tests.rs      # Passive-open + adversarial inputs
 ├── security_tests.rs    # Regression tests for the public-deployment review
 ├── sim_tests.rs         # Deterministic two-TCB link simulation (efficiency guards)
+├── offload_tests.rs     # Segmentation offload gives the same packets
 ├── smoltcp_interop_tests.rs # Interop against smoltcp
 └── property_tests.rs    # proptest fuzzing
 
